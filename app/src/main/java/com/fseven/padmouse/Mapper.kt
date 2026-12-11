@@ -260,6 +260,31 @@ class Mapper(
         handler.post(frameRunnable)
     }
 
+    /**
+     * 旋转/分辨率变化后更新映射边界。
+     *
+     * 触摸注入的绝对坐标以 display 当前逻辑坐标系为准，这里不做旋转矩阵换算，
+     * 只更新钳制边界并把越界光标拉回可见区域；在映射线程执行，避免与 60Hz tick 并发。
+     * 映射保持运行，不重启驱动。
+     */
+    fun updateScreenSize(width: Int, height: Int) {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        handler.post {
+            if (screenWidth == w && screenHeight == h) return@post
+            screenWidth = w
+            screenHeight = h
+            val clampedX = cursorX.coerceIn(0f, w.toFloat())
+            val clampedY = cursorY.coerceIn(0f, h.toFloat())
+            val clamped = clampedX != cursorX || clampedY != cursorY
+            cursorX = clampedX
+            cursorY = clampedY
+            Log.d("PadMouseMapper", "屏幕尺寸更新: ${w}x$h cursor=(${cursorX.toInt()},${cursorY.toInt()}) clamped=$clamped")
+            MouseService.moveTo(cursorX, cursorY)
+            listener?.onCursor(cursorX, cursorY)
+        }
+    }
+
     /** 停止驱动；若仍在拖拽/按住状态，先补发 up，避免按键卡住。 */
     fun stop() {
         if (!running) return

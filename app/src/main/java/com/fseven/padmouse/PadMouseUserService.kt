@@ -181,6 +181,10 @@ class PadMouseUserService : IPadMouse.Stub() {
     private var localScreenH = 0
     private var localConfigRaw: String? = null
 
+    /** 旋转检测：本地映射运行中每 [SIZE_POLL_MS] 低频率查询当前方向的应用区尺寸。 */
+    private var localSizeMonitorThread: HandlerThread? = null
+    private var localSizeMonitorHandler: Handler? = null
+
     /** 模式切换热键：App 通过配置串 modeToggle 下发；缺失时 BTN_THUMBL 单键兜底。 */
     @Volatile
     private var modeToggleBinding: ActionBinding = ActionBinding(DefaultBindings.BTN_THUMBL)
@@ -272,6 +276,7 @@ class PadMouseUserService : IPadMouse.Stub() {
                     "configLen=${config?.length ?: 0}"
             )
             mapper.start(width, height)
+            startSizeMonitorLocked()
 
             // 读取器换成本地 listener：事件不再经 Binder 回 App。
             synchronized(gamepadLock) {
@@ -302,6 +307,7 @@ class PadMouseUserService : IPadMouse.Stub() {
 
         // 映射停止后不再响应长按计时，避免回调落在已退出的线程上。
         localMappingHandler?.removeCallbacks(modeToggleRunnable)
+        stopSizeMonitorLocked()
 
         localMapper = null
         localMappingHandler = null
@@ -375,12 +381,21 @@ class PadMouseUserService : IPadMouse.Stub() {
         Log.i(LOCAL_TAG, "调试自启结果: ${localMappingStatus()}")
     }
 
-    /** 主屏尺寸：优先解析 dumpsys display 的 displayId 0 行，回退 wm size。 */
+    /**
+     * 主屏当前方向的应用区尺寸：优先解析 dumpsys display 的 displayId 0 行。
+     *
+     * 行内 `real WxH` 是自然方向物理尺寸，旋转后不变；`app WxH` 才随当前方向变化。
+     * 同一行还有 `largest app` / `smallest app`，用 lookbehind 排除，避免误取。
+     * 解析失败回退 `wm size`（设置了 override 时与当前方向一致）。
+     */
     private fun primaryDisplaySize(): Pair<Int, Int> = runCatching {
         val dump = shellExec("dumpsys display")
         val line = dump.lineSequence()
             .firstOrNull { it.contains("DisplayInfo{") && it.contains("displayId 0") }
-        val match = line?.let { Regex("real\\s+(\\d+)\\s*x\\s*(\\d+)").find(it) }
+        val match = line?.let {
+            // app 1080 x 2400；排除 largest app / smallest app。
+            Regex("(?<!largest\\s)(?<!smallest\\s)app\\s+(\\d+)\\s*x\\s*(\\d+)").find(it)
+        }
         if (match != null) {
             val w = match.groupValues[1].toInt()
             val h = match.groupValues[2].toInt()
@@ -395,6 +410,56 @@ class PadMouseUserService : IPadMouse.Stub() {
         }
         0 to 0
     }.getOrDefault(0 to 0)
+
+    /**
+     * 启动旋转检测线程（调用方需持有 [localMappingLock]）。
+     *
+     * 只在低频线程里跑 `dumpsys display`，发现尺寸变化后把新边界下发给 Mapper；
+     * 60Hz 帧循环不做任何 shell 调用。
+     */
+    private fun startSizeMonitorLocked() {
+        stopSizeMonitorLocked()
+        val thread = HandlerThread("local-size-monitor").apply { start() }
+        val handler = Handler(thread.looper)
+        val tick = object : Runnable {
+            override fun run() {
+                val mapper = synchronized(localMappingLock) {
+                    if (localMappingRunning) localMapper else null
+                } ?: return
+
+                val (w, h) = primaryDisplaySize()
+                if (w > 0 && h > 0) {
+                    val changed = synchronized(localMappingLock) {
+                        if (localMappingRunning && (w != localScreenW || h != localScreenH)) {
+                            localScreenW = w
+                            localScreenH = h
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (changed) {
+                        Log.i(LOCAL_TAG, "屏幕尺寸变化: ${w}x$h，更新映射边界 pid=${Process.myPid()}")
+                        mapper.updateScreenSize(w, h)
+                    }
+                }
+                handler.postDelayed(this, SIZE_POLL_MS)
+            }
+        }
+        localSizeMonitorThread = thread
+        localSizeMonitorHandler = handler
+        handler.post(tick)
+    }
+
+    /** 取消旋转检测并退出线程（调用方需持有 [localMappingLock]）。 */
+    private fun stopSizeMonitorLocked() {
+        val handler = localSizeMonitorHandler
+        val thread = localSizeMonitorThread
+        localSizeMonitorHandler = null
+        localSizeMonitorThread = null
+        handler?.removeCallbacksAndMessages(null)
+        thread?.quitSafely()
+    }
 
     // ---------------------------------------------------------------- 配置编解码（k=v;...）
 
@@ -1445,6 +1510,9 @@ class PadMouseUserService : IPadMouse.Stub() {
 
         /** 本地映射日志 tag（验收：adb logcat | grep PadMouseLocalMapping）。 */
         private const val LOCAL_TAG = "PadMouseLocalMapping"
+
+        /** 旋转检测间隔：2s 级低频探测，不进入 60Hz 帧循环。 */
+        private const val SIZE_POLL_MS = 2_000L
 
         /** 调试自启标记文件：存在则 UserService 构造时自动启动本地映射。 */
         private const val DEBUG_LOCAL_MAPPING_FLAG = "/data/local/tmp/padmouse_local_mapping"

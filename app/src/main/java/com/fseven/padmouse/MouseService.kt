@@ -612,6 +612,11 @@ class MouseService : Service() {
         if (cursorView != null) {
             applyPosition(cursorX, cursorY, updateLayout = true)
         }
+        // 旋转后屏幕逻辑尺寸变化：把新边界下发给映射，触摸注入的钳制与落点随之更新。
+        // 这里只更新尺寸，不重启映射，避免打断正在进行的拖拽/点击。
+        if (::mapper.isInitialized && mapper.isRunning) {
+            mapper.updateScreenSize(screenWidth, screenHeight)
+        }
     }
 
     override fun onDestroy() {
